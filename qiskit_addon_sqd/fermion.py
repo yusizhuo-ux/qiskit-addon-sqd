@@ -170,6 +170,7 @@ def diagonalize_fermionic_hamiltonian(
     carryover_threshold: float = 1e-4,
     callback: Callable[[list[SCIResult]], None] | None = None,
     seed: int | np.random.Generator | None = None,
+    trim: bool = False,
 ) -> SCIResult:
     """Run the sample-based quantum diagonalization (SQD) algorithm.
 
@@ -326,8 +327,9 @@ def diagonalize_fermionic_hamiltonian(
             samples_per_batch=samples_per_batch,
             num_batches=num_batches,
             rand_seed=rng,
-        )
+        ) 
 
+        
         # Convert bitstrings to CI strings and include requested and carryover strings
         ci_strings = []
         for samples in subsamples:
@@ -338,6 +340,8 @@ def diagonalize_fermionic_hamiltonian(
             samples_b, counts_b = np.unique(
                 bitstring_matrix_to_integers(samples[:, :norb]), return_counts=True
             )
+            
+            # print(len(samples_a), len(samples_b))  
             if symmetrize_spin:
                 # Merge the bitstrings for spin alpha and spin beta.
                 samples = np.concatenate((samples_a, samples_b))
@@ -351,6 +355,7 @@ def diagonalize_fermionic_hamiltonian(
                 # Truncate bitstrings to the maximum dimension.
                 # In this case, max_dim_a and max_dim_b are equal.
                 strs_a = strs_b = _unique_with_order_preserved(strs)[:max_dim_a]
+                # print(len(strs_a), len(strs_b))
             else:
                 # Sort the single-spin bitstrings in descending order by marginal probability.
                 samples_a = samples_a[np.argsort(counts_a)[::-1]]
@@ -366,7 +371,7 @@ def diagonalize_fermionic_hamiltonian(
             strs_b.sort()
             ci_strings.append((strs_a, strs_b))
 
-        # Run diagonalization
+            # Run diagonalization
         results = sci_solver(ci_strings, one_body_tensor, two_body_tensor, norb, nelec)
 
         # Call callback function if provided
@@ -374,13 +379,49 @@ def diagonalize_fermionic_hamiltonian(
             callback(results)
 
         # Get best result from batch
-        best_result_in_batch = min(results, key=lambda result: result.energy)
+        if not trim:
+            # Normal SQD, one stage diagonalization
+            best_result_in_batch = min(results, key=lambda result: result.energy)
+        else:
+            # TrimSQD, two stage diagonalization
+            trim_percentage = 1 / num_batches # Trim percentage adjusted to the number of batches to keep the number of determinants in the second stage manageablef
+            flag = True
+            original_len = len(results[0].sci_state.ci_strs_a)
+            while flag:
+                # print("Trim percentage for TrimSQD:", trim_percentage)
+                second_stage_strs_a = []
+                second_stage_strs_b = []
+                for result in results:
+                    sci_state = result.sci_state
+                    carryover_strings_a, carryover_strings_b = _select_strings_with_large_ci_weight_by_percentage(sci_state, trim_percentage, symmetrize_spin)
+                    # print(len(carryover_strings_a), len(carryover_strings_b))
+                    second_stage_strs_a.append(carryover_strings_a)
+                    second_stage_strs_b.append(carryover_strings_b)
+                second_stage_strs_a = _unique_with_order_preserved(np.concatenate(second_stage_strs_a))
+                second_stage_strs_b = _unique_with_order_preserved(np.concatenate(second_stage_strs_b))
+                if len(second_stage_strs_a) < original_len:
+                    # print("Adjusting trim percentage. Current len", len(second_stage_strs_a), "original len", original_len)
+                    trim_percentage = min(trim_percentage * 1.1, 1.0)
+                else:
+                    flag = False
+                # flag = False
+            
+            # print(len(second_stage_strs_a), len(second_stage_strs_b))
+            second_stage_strs_a = np.sort(second_stage_strs_a)
+            second_stage_strs_b = np.sort(second_stage_strs_b)
+            second_stage_ci_strings = [(second_stage_strs_a, second_stage_strs_b)]
+            second_stage_result = sci_solver(second_stage_ci_strings, one_body_tensor, two_body_tensor, norb, nelec)[0]
+            best_result_in_batch = second_stage_result
+            
+            if callback is not None:
+                print("Second stage for TrimSQD")
+                callback([second_stage_result])
+            
 
         # Check if the energy is the lowest seen so far
         if best_result is None or best_result_in_batch.energy < best_result.energy:
             best_result = best_result_in_batch
 
-        # Check convergence
         if (
             current_result is not None
             and abs(current_result.energy - best_result_in_batch.energy) < energy_tol
@@ -397,33 +438,86 @@ def diagonalize_fermionic_hamiltonian(
 
         # Carry over bitstrings with large CI weight
         sci_state = current_result.sci_state
-        flattened = sci_state.amplitudes.reshape(-1)
-        absolute_vals = np.abs(flattened)
-        indices = np.argsort(absolute_vals)
-        carryover_index = np.searchsorted(absolute_vals, carryover_threshold, sorter=indices)
-        carryover_indices = indices[carryover_index:]
-        _, n_strings_b = sci_state.amplitudes.shape
-        alpha_indices, beta_indices = np.divmod(carryover_indices, n_strings_b)
-        alpha_indices = np.unique(alpha_indices)
-        beta_indices = np.unique(beta_indices)
-        carryover_strings_a = sci_state.ci_strs_a[alpha_indices]
-        carryover_strings_b = sci_state.ci_strs_b[beta_indices]
-        # Sort carryover strings in descending order by marginal weight
-        weights_a = np.sum(np.abs(sci_state.amplitudes[alpha_indices]) ** 2, axis=1)
-        weights_b = np.sum(np.abs(sci_state.amplitudes[:, beta_indices]) ** 2, axis=0)
-        if symmetrize_spin:
-            carryover_strings = np.concatenate((carryover_strings_a, carryover_strings_b))
-            weights = np.concatenate((weights_a, weights_b))
-            carryover_strings = carryover_strings[np.argsort(weights)[::-1]]
-            carryover_strings = _unique_with_order_preserved(carryover_strings)
-            carryover_strings_a = carryover_strings_b = carryover_strings
-        else:
-            carryover_strings_a = carryover_strings_a[np.argsort(weights_a)[::-1]]
-            carryover_strings_b = carryover_strings_b[np.argsort(weights_b)[::-1]]
+        carryover_strings_a, carryover_strings_b = _select_strings_with_large_ci_weight_by_threshold(sci_state, carryover_threshold, symmetrize_spin)
+        # print(len(carryover_strings_a), len(carryover_strings_b))
+        # flattened = sci_state.amplitudes.reshape(-1)
+        # absolute_vals = np.abs(flattened)
+        # indices = np.argsort(absolute_vals)
+        # carryover_index = np.searchsorted(absolute_vals, carryover_threshold, sorter=indices)
+        # carryover_indices = indices[carryover_index:]
+        # _, n_strings_b = sci_state.amplitudes.shape
+        # alpha_indices, beta_indices = np.divmod(carryover_indices, n_strings_b)
+        # alpha_indices = np.unique(alpha_indices)
+        # beta_indices = np.unique(beta_indices)
+        # carryover_strings_a = sci_state.ci_strs_a[alpha_indices]
+        # carryover_strings_b = sci_state.ci_strs_b[beta_indices]
+        # # Sort carryover strings in descending order by marginal weight
+        # weights_a = np.sum(np.abs(sci_state.amplitudes[alpha_indices]) ** 2, axis=1)
+        # weights_b = np.sum(np.abs(sci_state.amplitudes[:, beta_indices]) ** 2, axis=0)
+        # if symmetrize_spin:
+        #     carryover_strings = np.concatenate((carryover_strings_a, carryover_strings_b))
+        #     weights = np.concatenate((weights_a, weights_b))
+        #     carryover_strings = carryover_strings[np.argsort(weights)[::-1]]
+        #     carryover_strings = _unique_with_order_preserved(carryover_strings)
+        #     carryover_strings_a = carryover_strings_b = carryover_strings
+        # else:
+        #     carryover_strings_a = carryover_strings_a[np.argsort(weights_a)[::-1]]
+        #     carryover_strings_b = carryover_strings_b[np.argsort(weights_b)[::-1]]
 
     # best_result is not None because there must have been at least one iteration
     return cast(SCIResult, best_result)
 
+def _select_strings_with_large_ci_weight_by_threshold(sci_state, threshold, symmetrize_spin):
+    flattened = sci_state.amplitudes.reshape(-1)
+    absolute_vals = np.abs(flattened)
+    indices = np.argsort(absolute_vals)
+    carryover_index = np.searchsorted(absolute_vals, threshold, sorter=indices)
+    carryover_indices = indices[carryover_index:]
+    # print(indices.shape, len(carryover_indices))
+    _, n_strings_b = sci_state.amplitudes.shape
+    alpha_indices, beta_indices = np.divmod(carryover_indices, n_strings_b)
+    alpha_indices = np.unique(alpha_indices)
+    beta_indices = np.unique(beta_indices)
+    carryover_strings_a = sci_state.ci_strs_a[alpha_indices]
+    carryover_strings_b = sci_state.ci_strs_b[beta_indices]
+    # Sort carryover strings in descending order by marginal weight
+    weights_a = np.sum(np.abs(sci_state.amplitudes[alpha_indices]) ** 2, axis=1)
+    weights_b = np.sum(np.abs(sci_state.amplitudes[:, beta_indices]) ** 2, axis=0)
+    if symmetrize_spin:
+        carryover_strings = np.concatenate((carryover_strings_a, carryover_strings_b))
+        weights = np.concatenate((weights_a, weights_b))
+        carryover_strings = carryover_strings[np.argsort(weights)[::-1]]
+        carryover_strings = _unique_with_order_preserved(carryover_strings)
+        carryover_strings_a = carryover_strings_b = carryover_strings
+    else:
+        carryover_strings_a = carryover_strings_a[np.argsort(weights_a)[::-1]]
+        carryover_strings_b = carryover_strings_b[np.argsort(weights_b)[::-1]]
+    return carryover_strings_a, carryover_strings_b
+
+def _select_strings_with_large_ci_weight_by_percentage(sci_state, percentage, symmetrize_spin):
+    marginal_weight = np.sum(np.abs(sci_state.amplitudes) ** 2, axis=1)
+    _, n_strings_b = sci_state.amplitudes.shape
+    trim_index = np.floor(n_strings_b * (1 - percentage)).astype(int)
+    indices = np.argsort(marginal_weight)
+    trimed_indices = indices[trim_index:]
+    # alpha_indices, beta_indices = np.divmod(carryover_indices, n_strings_b)
+    alpha_indices = trimed_indices
+    beta_indices = trimed_indices
+    carryover_strings_a = sci_state.ci_strs_a[alpha_indices]
+    carryover_strings_b = sci_state.ci_strs_b[beta_indices]
+    # Sort carryover strings in descending order by marginal weight
+    weights_a = np.sum(np.abs(sci_state.amplitudes[alpha_indices]) ** 2, axis=1)
+    weights_b = np.sum(np.abs(sci_state.amplitudes[:, beta_indices]) ** 2, axis=0)
+    if symmetrize_spin:
+        carryover_strings = np.concatenate((carryover_strings_a, carryover_strings_b))
+        weights = np.concatenate((weights_a, weights_b))
+        carryover_strings = carryover_strings[np.argsort(weights)[::-1]]
+        carryover_strings = _unique_with_order_preserved(carryover_strings)
+        carryover_strings_a = carryover_strings_b = carryover_strings
+    else:
+        carryover_strings_a = carryover_strings_a[np.argsort(weights_a)[::-1]]
+        carryover_strings_b = carryover_strings_b[np.argsort(weights_b)[::-1]]
+    return carryover_strings_a, carryover_strings_b
 
 def _unique_with_order_preserved(vals: np.ndarray) -> np.ndarray:
     """Return unique values of an array while preserving the original order."""
